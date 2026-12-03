@@ -61,3 +61,10 @@ from sentry_sdk.debug import init_debug_support
 
 init_debug_support()
 del init_debug_support
+
+# An init() behind a DSN check never runs without a DSN, so the coding agent hint can't
+# wait for it.
+from sentry_sdk._agent_hint import register_coding_agent_hint_exit_hook
+
+register_coding_agent_hint_exit_hook()
+del register_coding_agent_hint_exit_hook
