@@ -41,8 +41,10 @@ INIT_DID_NOT_RUN_NOTE = (
     "sentry_sdk.init() in {file} didn't run in this process. When it runs:"
 )
 
+# The patterns below are only used at exit, so they aren't compiled at import.
+
 # Where apps usually call init(). Only these files are looked at when init() didn't run.
-SETUP_FILE_NAME = re.compile(
+SETUP_FILE_NAME = (
     r"sentry|settings|observability|monitoring|telemetry"
     r"|^(main|__main__|app|application|server|config|production|prod|staging"
     r"|error_tracking|error_reporting|logging_config|wsgi|asgi|celery_app|celery"
@@ -60,7 +62,7 @@ SETUP_FOLDERS = (
     "sentry",
 )
 # These names are in every package, so they only count in a few folders.
-COMMON_FILE_NAME = re.compile(
+COMMON_FILE_NAME = (
     r"^(__init__|base|common|core|logging|logger|log|errors|extensions|utils|dev"
     r"|local|api|metrics)\.py$"
 )
@@ -71,13 +73,11 @@ MAX_SETUP_FILES_TO_READ = 5
 MAX_SETUP_FILE_BYTES = 200_000
 SETUP_FILE_SEARCH_SECONDS = 0.05
 
-SETUP_COMPLETE = re.compile(r"""["']agent_setup_complete["']\s*:\s*True""")
-TRACES_SAMPLE_RATE = re.compile(
-    r"traces_sample_rate\s*=\s*([^\n]+?),?\s*(?:#.*)?$", re.MULTILINE
-)
+SETUP_COMPLETE = r"""["']agent_setup_complete["']\s*:\s*True"""
+TRACES_SAMPLE_RATE = r"(?m)traces_sample_rate\s*=\s*([^\n]+?),?\s*(?:#.*)?$"
 # A literal 0 or None, also as the default of a lookup such as os.getenv("RATE", "0").
-RATE_IS_OFF = re.compile(r"""(?:^|[\s,(])(?:None|["']?0(?:\.0*)?["']?)[)\s]*$""")
-LOGS_INTEGRATION = re.compile(r"\b(?:LoggingIntegration|LoguruIntegration)\(")
+RATE_IS_OFF = r"""(?:^|[\s,(])(?:None|["']?0(?:\.0*)?["']?)[)\s]*$"""
+LOGS_INTEGRATION = r"\b(?:LoggingIntegration|LoguruIntegration)\("
 
 _exit_hook_registered = False
 _init_ran = False
@@ -214,9 +214,11 @@ def _find_changed_setup_files(found: "List[Tuple[str, str, bool]]") -> None:
         folder, name = os.path.split(path.lower())
         folder = os.path.basename(folder)
         if not (
-            SETUP_FILE_NAME.search(name)
+            re.search(SETUP_FILE_NAME, name)
             or folder in SETUP_FOLDERS
-            or (folder in COMMON_FILE_NAME_FOLDERS and COMMON_FILE_NAME.search(name))
+            or (
+                folder in COMMON_FILE_NAME_FOLDERS and re.search(COMMON_FILE_NAME, name)
+            )
         ) or _is_external_source(path):
             continue
         stats += 1
@@ -267,7 +269,7 @@ def _init_that_did_not_run() -> "Optional[Tuple[str, bool, bool]]":
         )
         if (
             call is None
-            or SETUP_COMPLETE.search(source)
+            or re.search(SETUP_COMPLETE, source)
             or "SENTRY_AGENT_HINTS" in source
         ):
             continue
@@ -279,11 +281,11 @@ def _init_that_did_not_run() -> "Optional[Tuple[str, bool, bool]]":
         # Options passed as **kwargs can't be read from the source.
         if "**" in args or not _setup_in_progress(path):
             continue
-        rate = TRACES_SAMPLE_RATE.search(args)
+        rate = re.search(TRACES_SAMPLE_RATE, args)
         tracing_on = "traces_sampler" in args or (
-            rate is not None and not RATE_IS_OFF.search(rate.group(1).strip())
+            rate is not None and not re.search(RATE_IS_OFF, rate.group(1).strip())
         )
-        logs_on = LOGS_INTEGRATION.search(source) is not None
+        logs_on = re.search(LOGS_INTEGRATION, source) is not None
         if not (tracing_on and logs_on):
             return path, tracing_on, logs_on
     return None
