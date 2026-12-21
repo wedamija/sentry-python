@@ -1,9 +1,11 @@
 import importlib
+import importlib.util
 import os
 import shutil
 import subprocess
 import sys
 import time
+import types
 
 import pytest
 
@@ -259,7 +261,7 @@ def run_setup_behind_dsn_check(tmp_path, monkeypatch, capsys):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(sentry_sdk._agent_hint, "_hints_at_exit", [])
     monkeypatch.setattr(sentry_sdk._agent_hint, "_exit_hook_registered", False)
-    monkeypatch.setattr(sentry_sdk._agent_hint, "_init_ran", False)
+    monkeypatch.setattr(sentry_sdk._agent_hint, "_init_called", False)
     at_exit = []
     monkeypatch.setattr(sentry_sdk._agent_hint.atexit, "register", at_exit.append)
     monkeypatch.syspath_prepend(str(tmp_path))
@@ -271,31 +273,39 @@ def run_setup_behind_dsn_check(tmp_path, monkeypatch, capsys):
         init="sentry_sdk.init",
         env={"CLAUDECODE": "1"},
         minutes_ago=0,
+        source=None,
+        other_files={},
+        before_exit=None,
     ):
         for name, value in env.items():
             monkeypatch.setenv(name, value)
         setup = tmp_path / file
         setup.parent.mkdir(parents=True, exist_ok=True)
         setup.write_text(
-            f"import os\n{imports}\n\n"
+            source
+            or f"import os\n{imports}\n\n"
             'dsn = os.environ.get("SENTRY_DSN")\n'
             "if dsn:\n"
             f"    {init}(\n        dsn=dsn,\n        {init_args}\n    )\n"
         )
         changed = time.time() - minutes_ago * 60
         os.utime(setup, (changed, changed))
+        for name, text in other_files.items():
+            (tmp_path / name).write_text(text)
 
         module = file[: -len(".py")].replace("/", ".")
+        modules = [module.split(".")[0]] + [n[: -len(".py")] for n in other_files]
         try:
-            importlib.import_module(module)
             # What `import sentry_sdk` does in a new process.
             sentry_sdk._agent_hint.register_coding_agent_hint_exit_hook()
+            for name in modules[1:] + [module]:
+                importlib.import_module(name)
+            if before_exit:
+                before_exit()
             for hook in at_exit:
                 hook()
         finally:
-            for name in [
-                m for m in sys.modules if m.split(".")[0] == module.split(".")[0]
-            ]:
+            for name in [m for m in sys.modules if m.split(".")[0] in modules]:
                 del sys.modules[name]
         return capsys.readouterr().err
 
@@ -336,6 +346,34 @@ def run_setup_behind_dsn_check(tmp_path, monkeypatch, capsys):
         (
             {"imports": "from sentry_sdk import init", "init": "init"},
             "sentry_sdk.init() in monitoring.py didn't run in this process.",
+        ),
+        (
+            {"imports": "import sentry_sdk as sentry", "init": "sentry.init"},
+            "sentry_sdk.init() in monitoring.py didn't run in this process.",
+        ),
+        (
+            {
+                "source": "import sentry_sdk\n\nRATE = 0\n\n\ndef setup(dsn):\n"
+                "    sentry_sdk.init(dsn=dsn, traces_sample_rate=RATE, environment='dev')\n"
+            },
+            "When it runs: Sentry will get errors from this app but not the request trace around them, and none of its logs.",
+        ),
+        (
+            {"init_args": "# traces_sample_rate=1.0,"},
+            "When it runs: Sentry will get errors from this app but not the request trace around them, and none of its logs.",
+        ),
+        (
+            {
+                "init_args": "traces_sample_rate=1.0,\n        shutdown_timeout=max(2, 0),"
+            },
+            "When it runs: Sentry will get errors from this app but none of its logs.",
+        ),
+        (
+            {
+                "imports": "import sentry_sdk\nfrom sentry_sdk.integrations.logging import LoggingIntegration",
+                "init_args": "traces_sample_rate=1.0,\n        integrations=[LoggingIntegration(level=None)],",
+            },
+            "When it runs: Sentry will get errors from this app but none of its logs.",
         ),
         (
             {"file": "myapp/settings/base.py"},
@@ -380,7 +418,44 @@ def test_coding_agent_hint_for_an_init_that_did_not_run(
             },
             id="tracing and logs on",
         ),
+        pytest.param(
+            {"init_args": "_experiments=dict(agent_setup_complete=True),"},
+            id="setup complete, dict()",
+        ),
+        pytest.param(
+            {
+                "imports": '"""sentry_sdk.init() only runs when SENTRY_DSN is set."""\n'
+                "import sentry_sdk\nfrom sentry_sdk.integrations.logging import LoggingIntegration as Logs",
+                "init_args": "traces_sample_rate=1.0,\n        integrations=[Logs()],",
+            },
+            id="tracing and logs on, init() named in a docstring",
+        ),
+        pytest.param(
+            {"source": "import sentry_sdk\n\n# sentry_sdk.init(dsn=None)\n"},
+            id="init() call in a comment",
+        ),
         pytest.param({"init_args": "**options,"}, id="options not in the source"),
+        pytest.param(
+            {
+                "source": "import sentry_sdk\n\ntry:\n"
+                "    sentry_sdk.init(no_such_option=True)\nexcept TypeError:\n    pass\n"
+            },
+            id="init() raised",
+        ),
+        pytest.param(
+            {
+                "imports": "import sentry_sdk\nos.environ['SENTRY_AGENT_HINTS'] = '0'",
+            },
+            id="turned off after the import",
+        ),
+        pytest.param(
+            {
+                "before_exit": lambda: setattr(
+                    sentry_sdk._agent_hint, "_exit_hook_pid", -1
+                )
+            },
+            id="forked child",
+        ),
         pytest.param({"file": "helpers.py"}, id="not a usual setup file name"),
         pytest.param({"file": "myapp/__init__.py"}, id="common name, other folder"),
         pytest.param({"minutes_ago": 120}, id="changed two hours ago"),
@@ -393,3 +468,132 @@ def test_no_coding_agent_hint_for_an_init_that_did_not_run(
     run_setup_behind_dsn_check, kwargs
 ):
     assert run_setup_behind_dsn_check(**kwargs) == ""
+
+
+def test_coding_agent_hint_for_an_init_that_ran_and_was_turned_off_later(
+    run_setup_behind_dsn_check,
+):
+    printed = run_setup_behind_dsn_check(
+        source="import os\nimport sentry_sdk\n\nsentry_sdk.init()\n"
+        "os.environ['SENTRY_AGENT_HINTS'] = '0'\n"
+    )
+
+    assert printed == ""
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9), reason="Python < 3.9 hits an early return"
+)
+def test_coding_agent_hint_reads_only_files_that_mention_the_sdk(
+    run_setup_behind_dsn_check,
+):
+    printed = run_setup_behind_dsn_check(
+        imports="import sentry_sdk\nimport config, logging_config, settings, telemetry, observability",
+        other_files={
+            name: "DEBUG = True\n"
+            for name in (
+                "config.py",
+                "logging_config.py",
+                "settings.py",
+                "telemetry.py",
+                "observability.py",
+            )
+        },
+    )
+
+    assert "sentry_sdk.init() in monitoring.py didn't run" in printed
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9), reason="Python < 3.9 hits an early return"
+)
+def test_coding_agent_hint_search_leaves_unusual_modules_alone(
+    run_setup_behind_dsn_check, tmp_path, monkeypatch
+):
+    (tmp_path / "lazy_settings.py").write_text(
+        f"open({str(tmp_path / 'ran')!r}, 'w').close()\n"
+    )
+    spec = importlib.util.find_spec("lazy_settings")
+    spec.loader = importlib.util.LazyLoader(spec.loader)
+    lazy = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lazy)
+    odd = types.ModuleType("odd_settings")
+    odd.__file__ = tmp_path / "odd_settings.py"
+    monkeypatch.setitem(sys.modules, "lazy_settings", lazy)
+    monkeypatch.setitem(sys.modules, "odd_settings", odd)
+
+    printed = run_setup_behind_dsn_check()
+
+    assert printed.startswith("[sentry] sentry_sdk.init() in monitoring.py didn't run")
+    assert printed.count("\n") == 1
+    assert not (tmp_path / "ran").exists()
+
+
+def test_no_init_call_is_read_from_a_file_that_does_not_parse():
+    # The file can change after Python imported it.
+    source = "import sentry_sdk\n\nsentry_sdk.init(\n"
+
+    assert sentry_sdk._agent_hint._read_init_call(source) is None
+
+
+def test_git_gets_no_time_after_the_deadline(tmp_path):
+    assert sentry_sdk._agent_hint._git(str(tmp_path), "version") != ""
+    assert (
+        sentry_sdk._agent_hint._git(str(tmp_path), "version", deadline=time.time() - 1)
+        == ""
+    )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9) or sys.platform not in ("darwin", "linux"),
+    reason="the hint hits an early return",
+)
+@pytest.mark.parametrize(
+    "run_workers, lines",
+    [
+        pytest.param("", 1, id="one process"),
+        pytest.param(
+            "import multiprocessing\n\n"
+            "if __name__ == '__main__':\n"
+            "    context = multiprocessing.get_context('spawn')\n"
+            "    workers = [context.Process(target=print) for _ in range(2)]\n"
+            "    [worker.start() for worker in workers]\n"
+            "    [worker.join() for worker in workers]\n",
+            1,
+            id="worker processes",
+        ),
+    ],
+)
+def test_coding_agent_hint_for_an_init_that_did_not_run_in_a_script(
+    tmp_path, run_workers, lines
+):
+    # Not a usual setup file name: the script that Python runs always counts.
+    (tmp_path / "bot.py").write_text(
+        "import os\nimport sentry_sdk\n\n"
+        'dsn = os.environ.get("SENTRY_DSN")\n'
+        "if dsn:\n    sentry_sdk.init(dsn=dsn)\n" + run_workers
+    )
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name
+        not in ("CI", "SENTRY_AGENT_HINTS", "SENTRY_DSN", *CODING_AGENT_ENV_VARS)
+    }
+    env["AI_AGENT"] = "test-agent"
+    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(sentry_sdk.__file__))
+
+    result = subprocess.run(
+        [sys.executable, "bot.py"],
+        cwd=str(tmp_path),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        timeout=60,
+    )
+
+    printed = [line for line in result.stderr.splitlines() if "[sentry]" in line]
+    assert len(printed) == lines, result.stderr
+    assert printed[0].startswith(
+        "[sentry] sentry_sdk.init() in bot.py didn't run in this process."
+    )
