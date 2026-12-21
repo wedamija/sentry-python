@@ -293,6 +293,7 @@ def run_setup_behind_dsn_check(tmp_path, monkeypatch, capsys):
         for name, text in other_files.items():
             (tmp_path / name).write_text(text)
 
+        importlib.invalidate_caches()
         module = file[: -len(".py")].replace("/", ".")
         modules = [module.split(".")[0]] + [n[: -len(".py")] for n in other_files]
         try:
@@ -384,6 +385,10 @@ def run_setup_behind_dsn_check(tmp_path, monkeypatch, capsys):
             "sentry_sdk.init() in __init__.py didn't run in this process.",
         ),
         (
+            {"file": "myapp/extensions.py"},
+            "sentry_sdk.init() in extensions.py didn't run in this process.",
+        ),
+        (
             {"env": {"CODEX_THREAD_ID": "1"}},
             "sentry_sdk.init() in monitoring.py didn't run in this process. When it runs: Tracing and logs are off, so Sentry only gets errors.",
         ),
@@ -456,8 +461,7 @@ def test_coding_agent_hint_for_an_init_that_did_not_run(
             },
             id="forked child",
         ),
-        pytest.param({"file": "helpers.py"}, id="not a usual setup file name"),
-        pytest.param({"file": "myapp/__init__.py"}, id="common name, other folder"),
+        pytest.param({"file": "test_monitoring.py"}, id="test file"),
         pytest.param({"minutes_ago": 120}, id="changed two hours ago"),
         pytest.param(
             {"init": "sentry_sdk.capture_message"}, id="no init() call in the file"
@@ -468,6 +472,128 @@ def test_no_coding_agent_hint_for_an_init_that_did_not_run(
     run_setup_behind_dsn_check, kwargs
 ):
     assert run_setup_behind_dsn_check(**kwargs) == ""
+
+
+SETUP_BEHIND_DSN_CHECK = (
+    "import os\nimport sentry_sdk\n\n"
+    'dsn = os.environ.get("SENTRY_DSN")\n'
+    "if dsn:\n    sentry_sdk.init(dsn=dsn)\n"
+)
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9), reason="Python < 3.9 hits an early return"
+)
+def test_coding_agent_hint_looks_at_usual_setup_files_first(
+    run_setup_behind_dsn_check,
+):
+    printed = run_setup_behind_dsn_check(
+        file="settings.py", other_files={"helpers.py": SETUP_BEHIND_DSN_CHECK}
+    )
+
+    assert "sentry_sdk.init() in settings.py didn't run" in printed
+
+
+def _git(setup, *args):
+    subprocess.run(["git", *args], cwd=str(setup.parent), check=True)
+
+
+def _old_setup_then(change):
+    def before_exit(setup):
+        _commit(setup, date="2020-01-01T00:00:00")
+        change(setup)
+
+    return before_exit
+
+
+def _edit(old, new, commit=False):
+    def change(setup):
+        setup.write_text(setup.read_text().replace(old, new))
+        if commit:
+            _commit(setup)
+
+    return change
+
+
+def _add_the_call_in_a_second_commit(setup):
+    source = setup.read_text()
+    setup.write_text("import os\n")
+    _commit(setup, date="2020-01-01T00:00:00")
+    setup.write_text(source)
+    _commit(setup)
+    setup.write_text(source + "\nDEBUG = True\n")
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9), reason="Python < 3.9 hits an early return"
+)
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize(
+    "before_exit, hint",
+    [
+        pytest.param(lambda setup: _git(setup, "init", "-q"), True, id="new file"),
+        pytest.param(_commit, True, id="file committed here a moment ago"),
+        pytest.param(
+            _old_setup_then(_edit("dsn=dsn,", "dsn=dsn,\n        environment='dev',")),
+            True,
+            id="old call, option added",
+        ),
+        pytest.param(
+            _old_setup_then(_edit("        traces_sample_rate=0.0,\n", "")),
+            True,
+            id="old call, option removed",
+        ),
+        pytest.param(
+            _old_setup_then(
+                _edit("dsn=dsn,", "dsn=dsn, environment='dev',", commit=True)
+            ),
+            True,
+            id="old call, changed in a commit made here",
+        ),
+        pytest.param(
+            _add_the_call_in_a_second_commit,
+            True,
+            id="call committed here, then another change",
+        ),
+        pytest.param(
+            _old_setup_then(_edit("import os\n", "import os\nimport json\n")),
+            False,
+            id="old call, change above it",
+        ),
+        pytest.param(
+            _old_setup_then(
+                lambda setup: setup.write_text(setup.read_text() + "X = 1\n")
+            ),
+            False,
+            id="old call, change below it",
+        ),
+        pytest.param(
+            _old_setup_then(
+                _edit("import os\n", "import os\nimport json\n", commit=True)
+            ),
+            False,
+            id="old call, other lines changed in a commit made here",
+        ),
+        pytest.param(
+            lambda setup: (
+                _commit(setup),
+                _git(setup, "config", "user.email", "someone.else@example.com"),
+            ),
+            False,
+            id="call committed by someone else",
+        ),
+    ],
+)
+def test_coding_agent_hint_for_an_init_that_did_not_run_needs_a_new_call(
+    run_setup_behind_dsn_check, tmp_path, before_exit, hint
+):
+    printed = run_setup_behind_dsn_check(
+        init_args="traces_sample_rate=0.0,",
+        before_exit=lambda: before_exit(tmp_path / "monitoring.py"),
+    )
+
+    assert ("sentry_sdk.init() in monitoring.py didn't run" in printed) is hint
+    assert printed.count("\n") == int(hint)
 
 
 def test_coding_agent_hint_for_an_init_that_ran_and_was_turned_off_later(
@@ -544,6 +670,18 @@ def test_git_gets_no_time_after_the_deadline(tmp_path):
     )
 
 
+def _coding_agent_env():
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name
+        not in ("CI", "SENTRY_AGENT_HINTS", "SENTRY_DSN", *CODING_AGENT_ENV_VARS)
+    }
+    env["AI_AGENT"] = "test-agent"
+    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(sentry_sdk.__file__))
+    return env
+
+
 @pytest.mark.skipif(
     sys.version_info < (3, 9) or sys.platform not in ("darwin", "linux"),
     reason="the hint hits an early return",
@@ -573,19 +711,10 @@ def test_coding_agent_hint_for_an_init_that_did_not_run_in_a_script(
         'dsn = os.environ.get("SENTRY_DSN")\n'
         "if dsn:\n    sentry_sdk.init(dsn=dsn)\n" + run_workers
     )
-    env = {
-        name: value
-        for name, value in os.environ.items()
-        if name
-        not in ("CI", "SENTRY_AGENT_HINTS", "SENTRY_DSN", *CODING_AGENT_ENV_VARS)
-    }
-    env["AI_AGENT"] = "test-agent"
-    env["PYTHONPATH"] = os.path.dirname(os.path.dirname(sentry_sdk.__file__))
-
     result = subprocess.run(
         [sys.executable, "bot.py"],
         cwd=str(tmp_path),
-        env=env,
+        env=_coding_agent_env(),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         encoding="utf-8",
@@ -597,3 +726,38 @@ def test_coding_agent_hint_for_an_init_that_did_not_run_in_a_script(
     assert printed[0].startswith(
         "[sentry] sentry_sdk.init() in bot.py didn't run in this process."
     )
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9) or sys.platform not in ("darwin", "linux"),
+    reason="the hint hits an early return",
+)
+@pytest.mark.parametrize(
+    "reader_is_gone, exit_code_and_hints",
+    [(False, (0, 1)), (True, (0, 0))],
+    ids=["stderr is read", "nobody reads stderr"],
+)
+def test_coding_agent_hint_keeps_the_exit_code(
+    tmp_path, reader_is_gone, exit_code_and_hints
+):
+    # What `python app.py 2>&1 | head -1` leaves behind after the first line.
+    (tmp_path / "app.py").write_text("import sentry_sdk\n\nsentry_sdk.init()\n")
+    read, write = os.pipe()
+    if reader_is_gone:
+        os.close(read)
+    try:
+        result = subprocess.run(
+            [sys.executable, "app.py"],
+            cwd=str(tmp_path),
+            env=_coding_agent_env(),
+            stdout=subprocess.DEVNULL,
+            stderr=write,
+            timeout=60,
+        )
+        os.close(write)
+        printed = b"" if reader_is_gone else os.read(read, 65536)
+    finally:
+        if not reader_is_gone:
+            os.close(read)
+
+    assert (result.returncode, printed.count(b"[sentry]")) == exit_code_and_hints

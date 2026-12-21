@@ -2,6 +2,8 @@ import ast
 import atexit
 import os
 import re
+import select
+import stat
 import subprocess
 import sys
 import threading
@@ -17,7 +19,7 @@ from sentry_sdk.utils import (
 
 if TYPE_CHECKING:
     from types import FrameType
-    from typing import Dict, List, Optional, Tuple
+    from typing import Dict, List, Optional, TextIO, Tuple
 
     from sentry_sdk.client import BaseClient
 
@@ -45,7 +47,7 @@ INIT_DID_NOT_RUN_NOTE = (
 
 # The patterns below are only used at exit, so they aren't compiled at import.
 
-# Where apps usually call init(). Only these files are looked at when init() didn't run.
+# Where apps usually call init(). These files are looked at first when init() didn't run.
 SETUP_FILE_NAME = (
     r"sentry|settings|observability|monitoring|telemetry"
     r"|^(main|__main__|app|application|server|config|production|prod|staging"
@@ -69,6 +71,8 @@ COMMON_FILE_NAME = (
     r"|local|api|metrics)\.py$"
 )
 COMMON_FILE_NAME_FOLDERS = ("app", "core")
+TEST_FILE_NAME = r"^(test_.*|.*_test|conftest)\.py$"
+DIFF_HUNK = r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@"
 
 MAX_SETUP_FILES_TO_STAT = 200
 MAX_SETUP_FILES_WITH_INIT = 5
@@ -122,7 +126,13 @@ def _git(cwd: str, *args: str, deadline: "Optional[float]" = None) -> str:
         return ""
 
 
-def _setup_in_progress(init_file: str, deadline: "Optional[float]" = None) -> bool:
+def _setup_in_progress(
+    init_file: str,
+    deadline: "Optional[float]" = None,
+    call_lines: "Optional[Tuple[int, int]]" = None,
+) -> bool:
+    """True when this user changed the file in the last hour. With call_lines, the change
+    also has to touch those lines."""
     now = time.time()
     cutoff = now - SETUP_IN_PROGRESS_SECONDS
     try:
@@ -140,24 +150,60 @@ def _setup_in_progress(init_file: str, deadline: "Optional[float]" = None) -> bo
     )
     if not status:
         return changed >= now - SETUP_IN_PROGRESS_SECONDS_WITHOUT_GIT
-    if "\n" in status:
+    uncommitted = status.split("\n")[1][:2] if "\n" in status else ""
+    if uncommitted and (call_lines is None or "?" in uncommitted or "A" in uncommitted):
         return True
 
-    # A checkout also gives a clean file a new mtime, so only count a commit
-    # that was made here.
-    committer = _git(
+    # A checkout also gives a clean file a new mtime, so only count commits
+    # that were made here.
+    commits = _git(
         cwd,
         "log",
-        "-1",
         f"--since={int(cutoff)}",
-        "--format=%ce",
+        "--format=%ce %P",
+        "--",
+        init_file,
+        deadline=deadline,
+    ).split("\n")
+    email = _git(cwd, "config", "user.email", deadline=deadline) if commits[0] else ""
+    # The newest commits to the file, as long as they're this user's.
+    own: "List[str]" = []
+    for commit in commits:
+        committer, _, parents = commit.partition(" ")
+        if not email or committer != email:
+            break
+        own.append(parents)
+    if call_lines is None:
+        return bool(own)
+    if not own and not uncommitted:
+        return False
+
+    # What the file looked like before this user's changes of the last hour.
+    before = own[-1].split(" ")[0] if own else "HEAD"
+    if not before:
+        # The first commit of the repo added the file.
+        return True
+    diff = _git(
+        cwd,
+        "diff",
+        "--no-ext-diff",
+        "--no-color",
+        "-U0",
+        before,
         "--",
         init_file,
         deadline=deadline,
     )
-    if not committer:
-        return False
-    return committer == _git(cwd, "config", "user.email", deadline=deadline)
+    first, last = call_lines
+    for hunk in re.finditer(DIFF_HUNK, diff, re.MULTILINE):
+        start, count = int(hunk[1]), int(hunk[2] or 1)
+        if hunk[2] == "0":
+            # Lines were removed after `start`.
+            if first <= start < last:
+                return True
+        elif start <= last and start + count > first:
+            return True
+    return False
 
 
 def _logs_on(client: "BaseClient") -> bool:
@@ -169,13 +215,14 @@ def _logs_on(client: "BaseClient") -> bool:
 
 
 def _find_changed_setup_files(found: "List[Tuple[str, str]]") -> None:
-    """Adds the path and source of loaded setup files that changed in the last hour and
-    mention sentry_sdk."""
+    """Adds the path and source of loaded project files that changed in the last hour and
+    mention sentry_sdk. The files where apps usually call init() come first."""
     with capture_internal_exceptions():
         sdk_or_stdlib = (os.path.dirname(__file__), os.path.dirname(os.__file__))
         cutoff = time.time() - SETUP_IN_PROGRESS_SECONDS
         main = sys.modules.get("__main__")
-        stats = 0
+        usual: "List[str]" = []
+        other: "List[str]" = []
         for module in list(sys.modules.values()):
             # Reading an attribute of a lazy module runs the module.
             if type(module) is not types.ModuleType:
@@ -187,23 +234,28 @@ def _find_changed_setup_files(found: "List[Tuple[str, str]]") -> None:
                 not isinstance(path, str)
                 or not path.endswith(".py")
                 or path.startswith(sdk_or_stdlib)
+                or _is_external_source(path)
             ):
                 continue
             folder, name = os.path.split(path.lower())
             folder = os.path.basename(folder)
-            if not (
-                module is main
-                or re.search(SETUP_FILE_NAME, name)
+            if module is main:
+                usual.insert(0, path)
+            elif re.search(TEST_FILE_NAME, name):
+                continue
+            elif (
+                re.search(SETUP_FILE_NAME, name)
                 or folder in SETUP_FOLDERS
                 or (
                     folder in COMMON_FILE_NAME_FOLDERS
                     and re.search(COMMON_FILE_NAME, name)
                 )
-            ) or _is_external_source(path):
-                continue
-            stats += 1
-            if stats > MAX_SETUP_FILES_TO_STAT:
-                return
+            ):
+                usual.append(path)
+            else:
+                other.append(path)
+
+        for path in (usual + other)[:MAX_SETUP_FILES_TO_STAT]:
             try:
                 if os.stat(path).st_mtime < cutoff:
                     continue
@@ -260,10 +312,10 @@ def _rate_is_off(
     return False
 
 
-def _read_init_call(source: str) -> "Optional[Tuple[bool, bool]]":
-    """The tracing and logs state of the first sentry_sdk.init() call in the source. None
-    when there's no call, the setup is marked complete, or its options aren't in the
-    call."""
+def _read_init_call(source: str) -> "Optional[Tuple[bool, bool, int, int]]":
+    """The tracing and logs state of the first sentry_sdk.init() call in the source, and
+    its first and last line. None when there's no call, the setup is marked complete, or
+    its options aren't in the call."""
     try:
         tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
@@ -368,7 +420,7 @@ def _read_init_call(source: str) -> "Optional[Tuple[bool, bool]]":
                     logs_on = True
     else:
         logs_on = True
-    return tracing_on, logs_on
+    return tracing_on, logs_on, call.lineno, call.end_lineno or call.lineno
 
 
 def _in_child_process() -> bool:
@@ -379,8 +431,8 @@ def _in_child_process() -> bool:
 
 
 def _init_that_did_not_run() -> "Optional[Tuple[str, bool, bool]]":
-    """The file, tracing and logs state of an init() call that this user just wrote and
-    that this process never reached, for example because no DSN was set."""
+    """The file, tracing and logs state of an init() call that this user just wrote or
+    changed and that this process never reached, for example because no DSN was set."""
     # A worker process often has no reason to call init(), and its parent prints the hint.
     if (
         sys.version_info < (3, 9)
@@ -404,11 +456,33 @@ def _init_that_did_not_run() -> "Optional[Tuple[str, bool, bool]]":
 
     deadline = time.time() + INIT_DID_NOT_RUN_GIT_SECONDS
     for path, source in files:
-        state = _read_init_call(source)
-        if state is None or all(state) or not _setup_in_progress(path, deadline):
+        call = _read_init_call(source)
+        if call is None:
             continue
-        return (path, *state)
+        tracing_on, logs_on, first_line, last_line = call
+        if (tracing_on and logs_on) or not _setup_in_progress(
+            path, deadline, (first_line, last_line)
+        ):
+            continue
+        return path, tracing_on, logs_on
     return None
+
+
+def _nobody_reads(stream: "TextIO") -> bool:
+    """True for a pipe that lost its reader, such as `| head -1` after its first line. A
+    write to it fails, and Python then exits with 120."""
+    try:
+        fd = stream.fileno()
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return False
+        poll = select.poll()
+        # macOS only reports a lost reader when asked if the pipe is writable.
+        poll.register(fd, select.POLLOUT)
+        return any(
+            event & (select.POLLERR | select.POLLHUP) for _, event in poll.poll(0)
+        )
+    except (AttributeError, OSError, ValueError):
+        return False
 
 
 def register_coding_agent_hint_exit_hook(init_called: bool = False) -> None:
@@ -495,6 +569,8 @@ def _write_coding_agent_hint() -> None:
             )
         if note:
             hint = f"{note} {hint}"
+        if _nobody_reads(sys.stderr):
+            return
         sys.stdout.flush()
         sys.stderr.write(f"[sentry] {hint} (hide with SENTRY_AGENT_HINTS=0)\n")
         sys.stderr.flush()
