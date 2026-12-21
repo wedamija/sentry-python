@@ -49,7 +49,7 @@ def _init(*args: "Optional[str]", **kwargs: "Any") -> None:
     This takes the same arguments as the client constructor.
     """
     with capture_internal_exceptions():
-        register_coding_agent_hint_exit_hook()
+        register_coding_agent_hint_exit_hook(init_called=True)
     client = sentry_sdk.Client(*args, **kwargs)
     sentry_sdk.get_global_scope().set_client(client)
     with capture_internal_exceptions():
