@@ -6,6 +6,7 @@ import subprocess
 import sys
 import time
 import types
+import warnings
 
 import pytest
 
@@ -158,7 +159,8 @@ def test_coding_agent_hint_without_a_dsn(run_app, monkeypatch, env, hint):
     assert SETUP_CHECKLIST_PATH in printed
 
 
-def _commit(app, date=None):
+def _commit(app, date=None, author_date=None, repo=None):
+    repo = repo or app.parent
     env = {
         **os.environ,
         "GIT_CONFIG_GLOBAL": os.devnull,
@@ -170,15 +172,17 @@ def _commit(app, date=None):
     }
     if date:
         env["GIT_AUTHOR_DATE"] = env["GIT_COMMITTER_DATE"] = date
+    if author_date:
+        env["GIT_AUTHOR_DATE"] = author_date
     for args in (
         ["init", "-q"],
         ["config", "user.email", "dev@example.com"],
-        ["add", app.name],
+        ["add", os.path.relpath(str(app), str(repo))],
         ["commit", "-q", "-m", "Set up Sentry"],
     ):
         subprocess.run(
             ["git", *args],
-            cwd=str(app.parent),
+            cwd=str(repo),
             env=env,
             check=True,
             stdout=subprocess.PIPE,
@@ -255,7 +259,14 @@ def test_coding_agent_hint_for_a_later_init_from_a_changed_file(run_app, tmp_pat
 
 @pytest.fixture
 def run_setup_behind_dsn_check(tmp_path, monkeypatch, capsys):
-    for name in ("CI", "SENTRY_AGENT_HINTS", "AI_AGENT", "SENTRY_DSN"):
+    for name in (
+        "CI",
+        "SENTRY_AGENT_HINTS",
+        "AI_AGENT",
+        "SENTRY_DSN",
+        "PYTEST_XDIST_WORKER",
+        "GIT_DIR",
+    ):
         monkeypatch.delenv(name, raising=False)
     for name in CODING_AGENT_ENV_VARS:
         monkeypatch.delenv(name, raising=False)
@@ -389,6 +400,43 @@ def run_setup_behind_dsn_check(tmp_path, monkeypatch, capsys):
             "sentry_sdk.init() in extensions.py didn't run in this process.",
         ),
         (
+            {"imports": "import sentry_sdk.integrations.logging"},
+            "sentry_sdk.init() in monitoring.py didn't run in this process.",
+        ),
+        (
+            {
+                "source": "\ufeffimport sentry_sdk\n\n\ndef setup(dsn):\n"
+                "    sentry_sdk.init(dsn=dsn)\n"
+            },
+            "sentry_sdk.init() in monitoring.py didn't run in this process.",
+        ),
+        (
+            {"init_args": 'traces_sample_rate=float(os.getenv("RATE") or 0),'},
+            "When it runs: Sentry will get errors from this app but not the request trace around them, and none of its logs.",
+        ),
+        (
+            {
+                "init_args": 'traces_sample_rate=float(os.getenv("RATE", "0")),',
+                "env": {"CLAUDECODE": "1", "RATE": "0.5"},
+            },
+            "When it runs: Sentry will get errors from this app but none of its logs.",
+        ),
+        (
+            {"init_args": 'traces_sample_rate=RATES.get("prod", 0),'},
+            "When it runs: Sentry will get errors from this app but none of its logs.",
+        ),
+        (
+            {
+                "source": "import sentry_sdk\n\nrate = 0\n\n\ndef setup(dsn, rate):\n"
+                "    sentry_sdk.init(dsn=dsn, traces_sample_rate=rate)\n"
+            },
+            "When it runs: Sentry will get errors from this app but none of its logs.",
+        ),
+        (
+            {"init_args": "traces_sampler=lambda context: 1.0,"},
+            "When it runs: Sentry will get errors from this app but none of its logs.",
+        ),
+        (
             {"env": {"CODEX_THREAD_ID": "1"}},
             "sentry_sdk.init() in monitoring.py didn't run in this process. When it runs: Tracing and logs are off, so Sentry only gets errors.",
         ),
@@ -462,6 +510,27 @@ def test_coding_agent_hint_for_an_init_that_did_not_run(
             id="forked child",
         ),
         pytest.param({"file": "test_monitoring.py"}, id="test file"),
+        pytest.param(
+            {
+                "init_args": "traces_sample_rate=1.0,\n        integrations=INTEGRATIONS,"
+            },
+            id="integrations not in the source",
+        ),
+        pytest.param(
+            {
+                "imports": "import sentry_sdk\nimport sentry_sdk.integrations.logging",
+                "init_args": "traces_sample_rate=1.0,\n        integrations=[sentry_sdk.integrations.logging.LoggingIntegration()],",
+            },
+            id="tracing and logs on, integration by its full name",
+        ),
+        pytest.param(
+            {"init_args": "_experiments={**EXPERIMENTS},"},
+            id="experiments not in the source",
+        ),
+        pytest.param(
+            {"env": {"CLAUDECODE": "1", "PYTEST_XDIST_WORKER": "gw1"}},
+            id="second pytest-xdist worker",
+        ),
         pytest.param({"minutes_ago": 120}, id="changed two hours ago"),
         pytest.param(
             {"init": "sentry_sdk.capture_message"}, id="no init() call in the file"
@@ -494,8 +563,8 @@ def test_coding_agent_hint_looks_at_usual_setup_files_first(
     assert "sentry_sdk.init() in settings.py didn't run" in printed
 
 
-def _git(setup, *args):
-    subprocess.run(["git", *args], cwd=str(setup.parent), check=True)
+def _git(repo, *args):
+    subprocess.run(["git", *args], cwd=str(repo), check=True)
 
 
 def _old_setup_then(change):
@@ -522,6 +591,7 @@ def _add_the_call_in_a_second_commit(setup):
     setup.write_text(source)
     _commit(setup)
     setup.write_text(source + "\nDEBUG = True\n")
+    _commit(setup)
 
 
 @pytest.mark.skipif(
@@ -531,7 +601,9 @@ def _add_the_call_in_a_second_commit(setup):
 @pytest.mark.parametrize(
     "before_exit, hint",
     [
-        pytest.param(lambda setup: _git(setup, "init", "-q"), True, id="new file"),
+        pytest.param(
+            lambda setup: _git(setup.parent, "init", "-q"), True, id="new file"
+        ),
         pytest.param(_commit, True, id="file committed here a moment ago"),
         pytest.param(
             _old_setup_then(_edit("dsn=dsn,", "dsn=dsn,\n        environment='dev',")),
@@ -553,7 +625,7 @@ def _add_the_call_in_a_second_commit(setup):
         pytest.param(
             _add_the_call_in_a_second_commit,
             True,
-            id="call committed here, then another change",
+            id="call committed here, then another commit",
         ),
         pytest.param(
             _old_setup_then(_edit("import os\n", "import os\nimport json\n")),
@@ -577,10 +649,15 @@ def _add_the_call_in_a_second_commit(setup):
         pytest.param(
             lambda setup: (
                 _commit(setup),
-                _git(setup, "config", "user.email", "someone.else@example.com"),
+                _git(setup.parent, "config", "user.email", "someone@example.com"),
             ),
             False,
             id="call committed by someone else",
+        ),
+        pytest.param(
+            lambda setup: _commit(setup, author_date="2020-01-01T00:00:00"),
+            False,
+            id="old commit, rebased here",
         ),
     ],
 )
@@ -594,6 +671,112 @@ def test_coding_agent_hint_for_an_init_that_did_not_run_needs_a_new_call(
 
     assert ("sentry_sdk.init() in monitoring.py didn't run" in printed) is hint
     assert printed.count("\n") == int(hint)
+
+
+SETUP_WITH_LINES_AROUND_THE_CALL = (
+    "import os\nimport sentry_sdk\n\n"
+    'dsn = os.environ.get("SENTRY_DSN")\n'
+    "if dsn:\n"
+    '    print("before")\n'
+    "    sentry_sdk.init(\n        dsn=dsn,\n    )\n"
+    '    print("after")\n'
+)
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9), reason="Python < 3.9 hits an early return"
+)
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize(
+    "old, new, hint",
+    [
+        ("sentry_sdk.init(\n", "sentry_sdk.init(  # errors only\n", True),
+        ("    )\n", "    )  # errors only\n", True),
+        ('    print("before")\n', '    print("Sentry is on")\n', False),
+        ('    print("before")\n', "", False),
+        ('    print("after")\n', '    print("Sentry is on")\n', False),
+        ('    print("after")\n', "", False),
+        ("    sentry_sdk.init(", "    if True:\n        sentry_sdk.init(", False),
+    ],
+    ids=[
+        "first line of the call",
+        "last line of the call",
+        "line above the call",
+        "line above the call removed",
+        "line below the call",
+        "line below the call removed",
+        "only the indent of the call",
+    ],
+)
+def test_coding_agent_hint_for_an_init_that_did_not_run_only_counts_the_lines_of_the_call(
+    run_setup_behind_dsn_check, tmp_path, old, new, hint
+):
+    change = _old_setup_then(_edit(old, new))
+    printed = run_setup_behind_dsn_check(
+        source=SETUP_WITH_LINES_AROUND_THE_CALL,
+        before_exit=lambda: change(tmp_path / "monitoring.py"),
+    )
+
+    assert ("sentry_sdk.init() in monitoring.py didn't run" in printed) is hint
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9), reason="Python < 3.9 hits an early return"
+)
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+def test_coding_agent_hint_for_an_init_that_did_not_run_in_a_git_hook(
+    run_setup_behind_dsn_check, tmp_path, monkeypatch
+):
+    def edit_an_old_setup_as_a_hook_sees_it():
+        setup = tmp_path / "myapp" / "monitoring.py"
+        _commit(setup, date="2020-01-01T00:00:00", repo=tmp_path)
+        setup.write_text(setup.read_text() + "X = 1\n")
+        monkeypatch.setenv("GIT_DIR", str(tmp_path / ".git"))
+
+    printed = run_setup_behind_dsn_check(
+        file="myapp/monitoring.py", before_exit=edit_an_old_setup_as_a_hook_sees_it
+    )
+
+    assert printed == ""
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 9), reason="Python < 3.9 hits an early return"
+)
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
+@pytest.mark.parametrize("in_a_repo, hint", [(True, False), (False, True)])
+def test_coding_agent_hint_for_an_init_that_did_not_run_when_git_does_not_answer(
+    run_setup_behind_dsn_check, tmp_path, monkeypatch, in_a_repo, hint
+):
+    def git_runs_out_of_time():
+        if in_a_repo:
+            _git(tmp_path, "init", "-q")
+        monkeypatch.setattr(sentry_sdk._agent_hint, "_git", lambda *a, **k: "")
+
+    printed = run_setup_behind_dsn_check(before_exit=git_runs_out_of_time)
+
+    assert ("sentry_sdk.init() in monitoring.py didn't run" in printed) is hint
+
+
+def test_no_coding_agent_hint_when_the_file_search_takes_too_long(
+    run_setup_behind_dsn_check, monkeypatch
+):
+    monkeypatch.setattr(
+        sentry_sdk._agent_hint,
+        "_find_changed_setup_files",
+        lambda found: time.sleep(0.5),
+    )
+
+    assert run_setup_behind_dsn_check() == ""
+
+
+def test_reading_the_init_call_shows_no_syntax_warnings():
+    source = 'import sentry_sdk\n\nDIGITS = "\\d+"\nsentry_sdk.init()\n'
+
+    with warnings.catch_warnings(record=True) as shown:
+        warnings.simplefilter("always")
+        assert sentry_sdk._agent_hint._read_init_call(source) is not None
+    assert shown == []
 
 
 def test_coding_agent_hint_for_an_init_that_ran_and_was_turned_off_later(
@@ -610,13 +793,13 @@ def test_coding_agent_hint_for_an_init_that_ran_and_was_turned_off_later(
 @pytest.mark.skipif(
     sys.version_info < (3, 9), reason="Python < 3.9 hits an early return"
 )
-def test_coding_agent_hint_reads_only_files_that_mention_the_sdk(
+def test_coding_agent_hint_only_counts_files_that_can_have_an_init_call(
     run_setup_behind_dsn_check,
 ):
     printed = run_setup_behind_dsn_check(
         imports="import sentry_sdk\nimport config, logging_config, settings, telemetry, observability",
         other_files={
-            name: "DEBUG = True\n"
+            name: "import sentry_sdk\n\nsentry_sdk.set_tag('a', 'b')\n"
             for name in (
                 "config.py",
                 "logging_config.py",
@@ -662,6 +845,7 @@ def test_no_init_call_is_read_from_a_file_that_does_not_parse():
     assert sentry_sdk._agent_hint._read_init_call(source) is None
 
 
+@pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 def test_git_gets_no_time_after_the_deadline(tmp_path):
     assert sentry_sdk._agent_hint._git(str(tmp_path), "version") != ""
     assert (
@@ -675,7 +859,13 @@ def _coding_agent_env():
         name: value
         for name, value in os.environ.items()
         if name
-        not in ("CI", "SENTRY_AGENT_HINTS", "SENTRY_DSN", *CODING_AGENT_ENV_VARS)
+        not in (
+            "CI",
+            "SENTRY_AGENT_HINTS",
+            "SENTRY_DSN",
+            "PYTEST_XDIST_WORKER",
+            *CODING_AGENT_ENV_VARS,
+        )
     }
     env["AI_AGENT"] = "test-agent"
     env["PYTHONPATH"] = os.path.dirname(os.path.dirname(sentry_sdk.__file__))

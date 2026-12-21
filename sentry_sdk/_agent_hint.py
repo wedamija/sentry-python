@@ -2,13 +2,12 @@ import ast
 import atexit
 import os
 import re
-import select
-import stat
 import subprocess
 import sys
 import threading
 import time
 import types
+import warnings
 from typing import TYPE_CHECKING
 
 from sentry_sdk.utils import (
@@ -19,7 +18,7 @@ from sentry_sdk.utils import (
 
 if TYPE_CHECKING:
     from types import FrameType
-    from typing import Dict, List, Optional, TextIO, Tuple
+    from typing import Dict, List, Optional, Tuple
 
     from sentry_sdk.client import BaseClient
 
@@ -39,6 +38,8 @@ SETUP_IN_PROGRESS_SECONDS = 60 * 60
 SETUP_IN_PROGRESS_SECONDS_WITHOUT_GIT = 10 * 60
 
 GIT_TIMEOUT_SECONDS = 2
+# A git hook gets these for its own repo. They point git at the wrong folder here.
+GIT_REPO_ENV_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR")
 
 NO_DSN_NOTE = "No DSN is set, so this run sends nothing to Sentry. When one is set:"
 INIT_DID_NOT_RUN_NOTE = (
@@ -54,23 +55,6 @@ SETUP_FILE_NAME = (
     r"|error_tracking|error_reporting|logging_config|wsgi|asgi|celery_app|celery"
     r"|worker|run)\.py$"
 )
-SETUP_FOLDERS = (
-    "settings",
-    "config",
-    "configs",
-    "configuration",
-    "conf",
-    "observability",
-    "monitoring",
-    "telemetry",
-    "sentry",
-)
-# These names are in every package, so they only count in a few folders.
-COMMON_FILE_NAME = (
-    r"^(__init__|base|common|core|logging|logger|log|errors|extensions|utils|dev"
-    r"|local|api|metrics)\.py$"
-)
-COMMON_FILE_NAME_FOLDERS = ("app", "core")
 TEST_FILE_NAME = r"^(test_.*|.*_test|conftest)\.py$"
 DIFF_HUNK = r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@"
 
@@ -78,8 +62,8 @@ MAX_SETUP_FILES_TO_STAT = 200
 MAX_SETUP_FILES_WITH_INIT = 5
 MAX_SETUP_FILE_BYTES = 200_000
 SETUP_FILE_SEARCH_SECONDS = 0.05
-# All git calls for an init() that didn't run share this much time.
-INIT_DID_NOT_RUN_GIT_SECONDS = 1
+# Reading the files and all git calls for an init() that didn't run share this much time.
+INIT_DID_NOT_RUN_SECONDS = 0.5
 
 LOGS_INTEGRATIONS = ("LoggingIntegration", "LoguruIntegration")
 
@@ -116,14 +100,25 @@ def _git(cwd: str, *args: str, deadline: "Optional[float]" = None) -> str:
         return subprocess.run(
             ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", *args],
             cwd=cwd,
+            env={k: v for k, v in os.environ.items() if k not in GIT_REPO_ENV_VARS},
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             encoding="utf-8",
+            errors="replace",
             timeout=timeout,
         ).stdout.strip()
     except (OSError, subprocess.TimeoutExpired):
         return ""
+
+
+def _in_git_repo(folder: str) -> bool:
+    while not os.path.exists(os.path.join(folder, ".git")):
+        parent = os.path.dirname(folder)
+        if parent == folder:
+            return False
+        folder = parent
+    return True
 
 
 def _setup_in_progress(
@@ -149,6 +144,9 @@ def _setup_in_progress(
         cwd, "status", "--porcelain", "--branch", "--", init_file, deadline=deadline
     )
     if not status:
+        # Git had no time left or refused, so the call can't be shown to be new.
+        if call_lines is not None and _in_git_repo(cwd):
+            return False
         return changed >= now - SETUP_IN_PROGRESS_SECONDS_WITHOUT_GIT
     uncommitted = status.split("\n")[1][:2] if "\n" in status else ""
     if uncommitted and (call_lines is None or "?" in uncommitted or "A" in uncommitted):
@@ -160,7 +158,7 @@ def _setup_in_progress(
         cwd,
         "log",
         f"--since={int(cutoff)}",
-        "--format=%ce %P",
+        "--format=%at %P%x09%ce",
         "--",
         init_file,
         deadline=deadline,
@@ -169,8 +167,12 @@ def _setup_in_progress(
     # The newest commits to the file, as long as they're this user's.
     own: "List[str]" = []
     for commit in commits:
-        committer, _, parents = commit.partition(" ")
+        written, _, committer = commit.partition("\t")
+        author_time, _, parents = written.partition(" ")
         if not email or committer != email:
+            break
+        # A rebase or an amend makes a new commit from an old change.
+        if call_lines is not None and int(author_time) < cutoff:
             break
         own.append(parents)
     if call_lines is None:
@@ -187,7 +189,10 @@ def _setup_in_progress(
         cwd,
         "diff",
         "--no-ext-diff",
+        "--no-textconv",
         "--no-color",
+        "--inter-hunk-context=0",
+        "-w",
         "-U0",
         before,
         "--",
@@ -216,7 +221,7 @@ def _logs_on(client: "BaseClient") -> bool:
 
 def _find_changed_setup_files(found: "List[Tuple[str, str]]") -> None:
     """Adds the path and source of loaded project files that changed in the last hour and
-    mention sentry_sdk. The files where apps usually call init() come first."""
+    can have an init() call. The files where apps usually call init() come first."""
     with capture_internal_exceptions():
         sdk_or_stdlib = (os.path.dirname(__file__), os.path.dirname(os.__file__))
         cutoff = time.time() - SETUP_IN_PROGRESS_SECONDS
@@ -237,20 +242,12 @@ def _find_changed_setup_files(found: "List[Tuple[str, str]]") -> None:
                 or _is_external_source(path)
             ):
                 continue
-            folder, name = os.path.split(path.lower())
-            folder = os.path.basename(folder)
+            name = os.path.basename(path).lower()
             if module is main:
                 usual.insert(0, path)
             elif re.search(TEST_FILE_NAME, name):
                 continue
-            elif (
-                re.search(SETUP_FILE_NAME, name)
-                or folder in SETUP_FOLDERS
-                or (
-                    folder in COMMON_FILE_NAME_FOLDERS
-                    and re.search(COMMON_FILE_NAME, name)
-                )
-            ):
+            elif re.search(SETUP_FILE_NAME, name):
                 usual.append(path)
             else:
                 other.append(path)
@@ -259,11 +256,11 @@ def _find_changed_setup_files(found: "List[Tuple[str, str]]") -> None:
             try:
                 if os.stat(path).st_mtime < cutoff:
                     continue
-                with open(path, encoding="utf-8", errors="ignore") as f:
+                with open(path, encoding="utf-8-sig", errors="ignore") as f:
                     source = f.read(MAX_SETUP_FILE_BYTES)
             except OSError:
                 continue
-            if "sentry_sdk" not in source:
+            if "sentry_sdk" not in source or "init(" not in source:
                 continue
             found.append((path, source))
             if len(found) >= MAX_SETUP_FILES_WITH_INIT:
@@ -281,8 +278,8 @@ def _name(node: "ast.expr") -> "Optional[str]":
 def _rate_is_off(
     node: "ast.expr", assigned: "Dict[str, ast.expr]", depth: int = 0
 ) -> bool:
-    """True when the expression is 0 or None with no environment variable set. An
-    expression that can't be read from the source counts as on."""
+    """True when the expression is 0 or None in this process. An expression that can't
+    be read from the source counts as on."""
     if depth > 5:
         return False
     if isinstance(node, ast.Constant):
@@ -298,17 +295,24 @@ def _rate_is_off(
         value = assigned.get(node.id)
         return value is not None and _rate_is_off(value, assigned, depth + 1)
     if isinstance(node, ast.BoolOp) and isinstance(node.op, ast.Or):
-        return _rate_is_off(node.values[-1], assigned, depth + 1)
-    if isinstance(node, ast.IfExp):
-        return _rate_is_off(node.body, assigned, depth + 1) and _rate_is_off(
-            node.orelse, assigned, depth + 1
-        )
+        return all(_rate_is_off(value, assigned, depth + 1) for value in node.values)
     if isinstance(node, ast.Call) and not node.keywords:
-        # float(...) around a lookup, and the default of os.getenv("RATE", "0").
-        if _name(node.func) in ("float", "int") and len(node.args) == 1:
-            return _rate_is_off(node.args[0], assigned, depth + 1)
-        if _name(node.func) in ("getenv", "get") and len(node.args) == 2:
-            return _rate_is_off(node.args[1], assigned, depth + 1)
+        func, args = node.func, node.args
+        if _name(func) in ("float", "int") and len(args) == 1:
+            return _rate_is_off(args[0], assigned, depth + 1)
+        # os.getenv("RATE", "0") and os.environ.get("RATE", "0").
+        if (
+            _name(func) == "getenv"
+            or (
+                isinstance(func, ast.Attribute)
+                and func.attr == "get"
+                and _name(func.value) == "environ"
+            )
+        ) and len(args) in (1, 2):
+            name = args[0].value if isinstance(args[0], ast.Constant) else None
+            if isinstance(name, str) and name in os.environ:
+                return _rate_is_off(ast.Constant(os.environ[name]), assigned, depth)
+            return len(args) == 1 or _rate_is_off(args[1], assigned, depth + 1)
     return False
 
 
@@ -317,18 +321,24 @@ def _read_init_call(source: str) -> "Optional[Tuple[bool, bool, int, int]]":
     its first and last line. None when there's no call, the setup is marked complete, or
     its options aren't in the call."""
     try:
-        tree = ast.parse(source)
+        # Python already showed the file's syntax warnings when it compiled it.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         return None
 
     sdk_names, init_names, logs_names = set(), set(), set(LOGS_INTEGRATIONS)
     assigned: "Dict[str, ast.expr]" = {}
+    stored: "Dict[str, int]" = {}
     calls = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "sentry_sdk":
                     sdk_names.add(alias.asname or alias.name)
+                elif alias.name.startswith("sentry_sdk.") and not alias.asname:
+                    sdk_names.add("sentry_sdk")
         elif isinstance(node, ast.ImportFrom) and node.module:
             for alias in node.names:
                 if node.module == "sentry_sdk" and alias.name == "init":
@@ -337,10 +347,15 @@ def _read_init_call(source: str) -> "Optional[Tuple[bool, bool, int, int]]":
                     logs_names.add(alias.asname or alias.name)
         elif isinstance(node, ast.Call):
             calls.append(node)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            stored[node.id] = stored.get(node.id, 0) + 1
+        elif isinstance(node, ast.arg):
+            stored[node.arg] = stored.get(node.arg, 0) + 1
+    # A name that gets a value in more than one place can't be read from the source.
     for statement in tree.body:
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1:
             target = statement.targets[0]
-            if isinstance(target, ast.Name):
+            if isinstance(target, ast.Name) and stored[target.id] == 1:
                 assigned[target.id] = statement.value
 
     for call in sorted(calls, key=lambda node: (node.lineno, node.col_offset)):
@@ -370,25 +385,12 @@ def _read_init_call(source: str) -> "Optional[Tuple[bool, bool, int, int]]":
 
     experiments = options.get("_experiments")
     if experiments is not None:
-        if isinstance(experiments, ast.Dict):
-            pairs = zip(experiments.keys, experiments.values)
-            flags = [
-                value
-                for key, value in pairs
-                if isinstance(key, ast.Constant) and key.value == "agent_setup_complete"
-            ]
-        elif isinstance(experiments, ast.Call) and _name(experiments.func) == "dict":
-            flags = [
-                keyword.value
-                for keyword in experiments.keywords
-                if keyword.arg == "agent_setup_complete"
-            ]
-            if experiments.args or any(k.arg is None for k in experiments.keywords):
-                return None
-        else:
+        if not isinstance(experiments, ast.Dict) or None in experiments.keys:
             return None
-        if any(not isinstance(f, ast.Constant) or f.value for f in flags):
-            return None
+        for key, value in zip(experiments.keys, experiments.values):
+            if isinstance(key, ast.Constant) and key.value == "agent_setup_complete":
+                if not isinstance(value, ast.Constant) or value.value:
+                    return None
 
     sampler = options.get("traces_sampler")
     rate = options.get("traces_sample_rate")
@@ -423,8 +425,15 @@ def _read_init_call(source: str) -> "Optional[Tuple[bool, bool, int, int]]":
     return tracing_on, logs_on, call.lineno, call.end_lineno or call.lineno
 
 
-def _in_child_process() -> bool:
+def _in_worker_process() -> bool:
     if os.getpid() != _exit_hook_pid:
+        return True
+    # pytest-xdist workers all load the same files, so only the first one counts.
+    if os.environ.get("PYTEST_XDIST_WORKER", "gw0") != "gw0":
+        return True
+    # A spawned worker and the fork server load the main script under this name.
+    main = sys.modules.get("__mp_main__")
+    if type(main) is types.ModuleType and main.__dict__["__name__"] == "__mp_main__":
         return True
     multiprocessing = sys.modules.get("multiprocessing")
     return multiprocessing is not None and multiprocessing.parent_process() is not None
@@ -433,12 +442,9 @@ def _in_child_process() -> bool:
 def _init_that_did_not_run() -> "Optional[Tuple[str, bool, bool]]":
     """The file, tracing and logs state of an init() call that this user just wrote or
     changed and that this process never reached, for example because no DSN was set."""
-    # A worker process often has no reason to call init(), and its parent prints the hint.
-    if (
-        sys.version_info < (3, 9)
-        or sys.platform not in ("darwin", "linux")
-        or _in_child_process()
-    ):
+    # A worker often has no reason to call init(), and each worker would print its own
+    # hint. The parent prints one if it loaded the setup file too.
+    if _in_worker_process():
         return None
 
     # A stat() on a slow or dead mount has no timeout of its own.
@@ -446,16 +452,15 @@ def _init_that_did_not_run() -> "Optional[Tuple[str, bool, bool]]":
     search = threading.Thread(
         target=_find_changed_setup_files, args=(files,), daemon=True
     )
-    try:
-        search.start()
-    except RuntimeError:
-        return None
+    search.start()
     search.join(SETUP_FILE_SEARCH_SECONDS)
     if search.is_alive():
         return None
 
-    deadline = time.time() + INIT_DID_NOT_RUN_GIT_SECONDS
+    deadline = time.time() + INIT_DID_NOT_RUN_SECONDS
     for path, source in files:
+        if time.time() > deadline:
+            break
         call = _read_init_call(source)
         if call is None:
             continue
@@ -468,21 +473,19 @@ def _init_that_did_not_run() -> "Optional[Tuple[str, bool, bool]]":
     return None
 
 
-def _nobody_reads(stream: "TextIO") -> bool:
-    """True for a pipe that lost its reader, such as `| head -1` after its first line. A
-    write to it fails, and Python then exits with 120."""
+def _write_to_stderr(line: str) -> None:
+    """Writes with no buffer. A write that fails, such as to `| head -1` after its first
+    line, would stay in the buffer of sys.stderr, and Python then exits with 120."""
+    stream = sys.stderr
     try:
         fd = stream.fileno()
-        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
-            return False
-        poll = select.poll()
-        # macOS only reports a lost reader when asked if the pipe is writable.
-        poll.register(fd, select.POLLOUT)
-        return any(
-            event & (select.POLLERR | select.POLLHUP) for _, event in poll.poll(0)
-        )
     except (AttributeError, OSError, ValueError):
-        return False
+        stream.write(line)
+        stream.flush()
+        return
+    stream.flush()
+    encoding = getattr(stream, "encoding", None) or "utf-8"
+    os.write(fd, line.encode(encoding, "backslashreplace"))
 
 
 def register_coding_agent_hint_exit_hook(init_called: bool = False) -> None:
@@ -492,10 +495,17 @@ def register_coding_agent_hint_exit_hook(init_called: bool = False) -> None:
 
     # Set before the client is made, so an init() that raises doesn't count as not run.
     _init_called = _init_called or init_called
-    if not _exit_hook_registered and _running_under_coding_agent():
+    if (
+        not _exit_hook_registered
+        and sys.version_info >= (3, 9)
+        and sys.platform in ("darwin", "linux")
+        and _running_under_coding_agent()
+    ):
         _exit_hook_registered = True
         _exit_hook_pid = os.getpid()
-        _main_file = getattr(sys.modules.get("__main__"), "__file__", None)
+        main = sys.modules.get("__main__")
+        if type(main) is types.ModuleType:
+            _main_file = main.__dict__.get("__file__")
         atexit.register(_write_coding_agent_hint)
 
 
@@ -569,11 +579,8 @@ def _write_coding_agent_hint() -> None:
             )
         if note:
             hint = f"{note} {hint}"
-        if _nobody_reads(sys.stderr):
-            return
         sys.stdout.flush()
-        sys.stderr.write(f"[sentry] {hint} (hide with SENTRY_AGENT_HINTS=0)\n")
-        sys.stderr.flush()
+        _write_to_stderr(f"[sentry] {hint} (hide with SENTRY_AGENT_HINTS=0)\n")
 
 
 def show_coding_agent_hint(client: "BaseClient", caller: "FrameType") -> None:
@@ -583,8 +590,6 @@ def show_coding_agent_hint(client: "BaseClient", caller: "FrameType") -> None:
     logs_on = _logs_on(client)
     if (
         not _exit_hook_registered
-        or sys.version_info < (3, 9)
-        or sys.platform not in ("darwin", "linux")
         or options["_experiments"].get("agent_setup_complete")
         or (tracing_on and logs_on)
     ):
